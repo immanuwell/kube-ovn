@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,6 +106,343 @@ func Test_readyToRemoveFinalizer(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, readyToRemoveFinalizer(tc.subnet))
+		})
+	}
+}
+
+func TestAddPolicyRouteForU2OInterconn_OverlayOnlyRouting(t *testing.T) {
+	t.Parallel()
+
+	const (
+		subnetName  = "subnet-a"
+		overlayName = "overlay-a"
+		vlanName    = "vlan1"
+		cidr        = "10.16.1.0/24"
+		overlayCIDR = "10.244.0.0/16"
+		gateway     = "10.16.1.1"
+	)
+
+	subnet := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: subnetName},
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:                util.DefaultVpc,
+			Vlan:               vlanName,
+			CIDRBlock:          cidr,
+			Gateway:            gateway,
+			U2OInterconnection: true,
+			U2OFeatures: kubeovnv1.U2OFeatures{
+				OverlayOnlyRouting: true,
+			},
+		},
+		Status: kubeovnv1.SubnetStatus{
+			U2OInterconnectionVPC: util.DefaultVpc,
+		},
+	}
+	overlaySubnet := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: overlayName},
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:       util.DefaultVpc,
+			CIDRBlock: overlayCIDR,
+		},
+	}
+
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{subnet, overlaySubnet},
+	})
+	require.NoError(t, err)
+
+	ctrl := fc.fakeController
+	mockOvnClient := fc.mockOvnClient
+	u2oExcludeIP4Ag := strings.ReplaceAll(fmt.Sprintf(util.U2OExcludeIPAg, subnet.Name, "ip4"), "-", ".")
+	u2oExcludeIP6Ag := strings.ReplaceAll(fmt.Sprintf(util.U2OExcludeIPAg, subnet.Name, "ip6"), "-", ".")
+	overlayCIDRs4Ag, overlayCIDRs6Ag := u2oOverlayCIDRsAddressSetNames(subnet.Spec.Vpc)
+	overlayExternalIDs := u2oOverlayCIDRsAddressSetExternalIDs(subnet.Spec.Vpc)
+	overlayPolicyExternalIDs := buildPolicyRouteExternalIDs(subnet.Name, map[string]string{
+		"isU2ORoutePolicy":            "true",
+		"isU2OOverlayOnlyRoutePolicy": "true",
+	})
+	routeExternalIDs := buildPolicyRouteExternalIDs(subnet.Name, map[string]string{"isU2ORoutePolicy": "true"})
+
+	mockOvnClient.EXPECT().DeleteAddressSet(u2oExcludeIP4Ag, u2oExcludeIP6Ag).Return(nil)
+	mockOvnClient.EXPECT().CreateAddressSet(overlayCIDRs4Ag, overlayExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().CreateAddressSet(overlayCIDRs6Ag, overlayExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddressSetUpdateAddress(overlayCIDRs4Ag, overlayCIDR).Return(nil)
+	mockOvnClient.EXPECT().AddressSetUpdateAddress(overlayCIDRs6Ag).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.U2OSubnetPolicyPriority, fmt.Sprintf("ip4.src == $%s && ip4.dst == %s", overlayCIDRs4Ag, cidr), string(kubeovnv1.PolicyRouteActionAllow), ([]string)(nil), ([]string)(nil), overlayPolicyExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.U2OPhysicalGatewayPolicyPriority, fmt.Sprintf("ip4.src == %s", cidr), string(kubeovnv1.PolicyRouteActionReroute), []string{gateway}, ([]string)(nil), routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().GetLogicalRouter(util.DefaultVpc, true).Return(&ovnnb.LogicalRouter{Name: util.DefaultVpc}, nil)
+	mockOvnClient.EXPECT().ListLogicalRouterPolicies(util.DefaultVpc, -1, map[string]string{
+		"isU2ORoutePolicy": "true",
+		"vendor":           util.CniTypeName,
+		"subnet":           subnet.Name,
+	}, true).Return(nil, nil)
+
+	err = ctrl.addPolicyRouteForU2OInterconn(subnet)
+	require.NoError(t, err)
+}
+
+func TestAddPolicyRouteForU2OInterconn_OverlayOnlyRoutingDeletesLegacyPolicies(t *testing.T) {
+	t.Parallel()
+
+	const (
+		subnetName  = "subnet-a"
+		overlayName = "overlay-a"
+		vlanName    = "vlan1"
+		cidr        = "10.16.1.0/24"
+		overlayCIDR = "10.244.0.0/16"
+		gateway     = "10.16.1.1"
+	)
+
+	subnet := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: subnetName},
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:                util.DefaultVpc,
+			Vlan:               vlanName,
+			CIDRBlock:          cidr,
+			Gateway:            gateway,
+			U2OInterconnection: true,
+			U2OFeatures: kubeovnv1.U2OFeatures{
+				OverlayOnlyRouting: true,
+			},
+		},
+		Status: kubeovnv1.SubnetStatus{
+			U2OInterconnectionVPC: util.DefaultVpc,
+		},
+	}
+	overlaySubnet := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: overlayName},
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:       util.DefaultVpc,
+			CIDRBlock: overlayCIDR,
+		},
+	}
+
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{subnet, overlaySubnet},
+	})
+	require.NoError(t, err)
+
+	ctrl := fc.fakeController
+	mockOvnClient := fc.mockOvnClient
+	u2oExcludeIP4Ag := strings.ReplaceAll(fmt.Sprintf(util.U2OExcludeIPAg, subnet.Name, "ip4"), "-", ".")
+	u2oExcludeIP6Ag := strings.ReplaceAll(fmt.Sprintf(util.U2OExcludeIPAg, subnet.Name, "ip6"), "-", ".")
+	overlayCIDRs4Ag, overlayCIDRs6Ag := u2oOverlayCIDRsAddressSetNames(subnet.Spec.Vpc)
+	overlayExternalIDs := u2oOverlayCIDRsAddressSetExternalIDs(subnet.Spec.Vpc)
+	overlayPolicyExternalIDs := buildPolicyRouteExternalIDs(subnet.Name, map[string]string{
+		"isU2ORoutePolicy":            "true",
+		"isU2OOverlayOnlyRoutePolicy": "true",
+	})
+	routeExternalIDs := buildPolicyRouteExternalIDs(subnet.Name, map[string]string{"isU2ORoutePolicy": "true"})
+
+	legacyAllowMatch := fmt.Sprintf("ip4.dst == %s", cidr)
+	legacyNodeMatch := fmt.Sprintf("ip4.dst == $%s && ip4.src == %s", u2oExcludeIP4Ag, cidr)
+	overlayToUnderlayMatch := fmt.Sprintf("ip4.src == $%s && ip4.dst == %s", overlayCIDRs4Ag, cidr)
+	underlayToOverlayMatch := fmt.Sprintf("ip4.src == %s && ip4.dst == $%s", cidr, overlayCIDRs4Ag)
+	physicalGwMatch := fmt.Sprintf("ip4.src == %s", cidr)
+
+	mockOvnClient.EXPECT().DeleteAddressSet(u2oExcludeIP4Ag, u2oExcludeIP6Ag).Return(nil)
+	mockOvnClient.EXPECT().CreateAddressSet(overlayCIDRs4Ag, overlayExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().CreateAddressSet(overlayCIDRs6Ag, overlayExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddressSetUpdateAddress(overlayCIDRs4Ag, overlayCIDR).Return(nil)
+	mockOvnClient.EXPECT().AddressSetUpdateAddress(overlayCIDRs6Ag).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.U2OSubnetPolicyPriority, overlayToUnderlayMatch, string(kubeovnv1.PolicyRouteActionAllow), ([]string)(nil), ([]string)(nil), overlayPolicyExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.U2OPhysicalGatewayPolicyPriority, physicalGwMatch, string(kubeovnv1.PolicyRouteActionReroute), []string{gateway}, ([]string)(nil), routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().GetLogicalRouter(util.DefaultVpc, true).Return(&ovnnb.LogicalRouter{Name: util.DefaultVpc}, nil)
+	mockOvnClient.EXPECT().ListLogicalRouterPolicies(util.DefaultVpc, -1, map[string]string{
+		"isU2ORoutePolicy": "true",
+		"vendor":           util.CniTypeName,
+		"subnet":           subnet.Name,
+	}, true).Return([]*ovnnb.LogicalRouterPolicy{
+		{
+			UUID:     "legacy-allow",
+			Priority: util.U2OSubnetPolicyPriority,
+			Match:    legacyAllowMatch,
+		},
+		{
+			UUID:     "legacy-node",
+			Priority: util.SubnetRouterPolicyPriority,
+			Match:    legacyNodeMatch,
+		},
+		{
+			UUID:     "overlay-to-underlay",
+			Priority: util.U2OSubnetPolicyPriority,
+			Match:    overlayToUnderlayMatch,
+		},
+		{
+			UUID:     "underlay-to-overlay",
+			Priority: util.U2OSubnetPolicyPriority,
+			Match:    underlayToOverlayMatch,
+		},
+		{
+			UUID:     "old-physical-gw",
+			Priority: util.GatewayRouterPolicyPriority,
+			Match:    physicalGwMatch,
+		},
+		{
+			UUID:     "physical-gw",
+			Priority: util.U2OPhysicalGatewayPolicyPriority,
+			Match:    physicalGwMatch,
+		},
+	}, nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "legacy-allow").Return(nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "legacy-node").Return(nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "underlay-to-overlay").Return(nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "old-physical-gw").Return(nil)
+
+	err = ctrl.addPolicyRouteForU2OInterconn(subnet)
+	require.NoError(t, err)
+}
+
+func TestAddPolicyRouteForU2OInterconn_LegacyRoutingDeletesOverlayOnlyPolicies(t *testing.T) {
+	t.Parallel()
+
+	const (
+		subnetName = "subnet-a"
+		vlanName   = "vlan1"
+		cidr       = "10.16.1.0/24"
+		gateway    = "10.16.1.1"
+	)
+
+	subnet := &kubeovnv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: subnetName},
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:                util.DefaultVpc,
+			Vlan:               vlanName,
+			CIDRBlock:          cidr,
+			Gateway:            gateway,
+			U2OInterconnection: true,
+		},
+		Status: kubeovnv1.SubnetStatus{
+			U2OInterconnectionVPC: util.DefaultVpc,
+		},
+	}
+
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{subnet},
+	})
+	require.NoError(t, err)
+
+	ctrl := fc.fakeController
+	mockOvnClient := fc.mockOvnClient
+	u2oExcludeIP4Ag := strings.ReplaceAll(fmt.Sprintf(util.U2OExcludeIPAg, subnet.Name, "ip4"), "-", ".")
+	u2oExcludeIP6Ag := strings.ReplaceAll(fmt.Sprintf(util.U2OExcludeIPAg, subnet.Name, "ip6"), "-", ".")
+	overlayCIDRs4Ag, _ := u2oOverlayCIDRsAddressSetNames(subnet.Spec.Vpc)
+	routeExternalIDs := buildPolicyRouteExternalIDs(subnet.Name, map[string]string{"isU2ORoutePolicy": "true"})
+
+	legacyAllowMatch := fmt.Sprintf("ip4.dst == %s", cidr)
+	legacyNodeMatch := fmt.Sprintf("ip4.dst == $%s && ip4.src == %s", u2oExcludeIP4Ag, cidr)
+	physicalGwMatch := fmt.Sprintf("ip4.src == %s", cidr)
+	overlayToUnderlayMatch := fmt.Sprintf("ip4.src == $%s && ip4.dst == %s", overlayCIDRs4Ag, cidr)
+	underlayToOverlayMatch := fmt.Sprintf("ip4.src == %s && ip4.dst == $%s", cidr, overlayCIDRs4Ag)
+
+	mockOvnClient.EXPECT().CreateAddressSet(u2oExcludeIP4Ag, routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().CreateAddressSet(u2oExcludeIP6Ag, routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.U2OSubnetPolicyPriority, legacyAllowMatch, string(kubeovnv1.PolicyRouteActionAllow), ([]string)(nil), ([]string)(nil), routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.SubnetRouterPolicyPriority, legacyNodeMatch, string(kubeovnv1.PolicyRouteActionReroute), []string{gateway}, ([]string)(nil), routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().AddLogicalRouterPolicy(util.DefaultVpc, util.GatewayRouterPolicyPriority, physicalGwMatch, string(kubeovnv1.PolicyRouteActionReroute), []string{gateway}, ([]string)(nil), routeExternalIDs).Return(nil)
+	mockOvnClient.EXPECT().GetLogicalRouter(util.DefaultVpc, true).Return(&ovnnb.LogicalRouter{Name: util.DefaultVpc}, nil)
+	mockOvnClient.EXPECT().ListLogicalRouterPolicies(util.DefaultVpc, -1, map[string]string{
+		"isU2ORoutePolicy": "true",
+		"vendor":           util.CniTypeName,
+		"subnet":           subnet.Name,
+	}, true).Return([]*ovnnb.LogicalRouterPolicy{
+		{
+			UUID:     "legacy-allow",
+			Priority: util.U2OSubnetPolicyPriority,
+			Match:    legacyAllowMatch,
+		},
+		{
+			UUID:     "legacy-node",
+			Priority: util.SubnetRouterPolicyPriority,
+			Match:    legacyNodeMatch,
+		},
+		{
+			UUID:     "physical-gw",
+			Priority: util.GatewayRouterPolicyPriority,
+			Match:    physicalGwMatch,
+		},
+		{
+			UUID:     "overlay-to-underlay",
+			Priority: util.U2OSubnetPolicyPriority,
+			Match:    overlayToUnderlayMatch,
+		},
+		{
+			UUID:     "underlay-to-overlay",
+			Priority: util.U2OSubnetPolicyPriority,
+			Match:    underlayToOverlayMatch,
+		},
+		{
+			UUID:     "overlay-only-physical-gw",
+			Priority: util.U2OPhysicalGatewayPolicyPriority,
+			Match:    physicalGwMatch,
+		},
+	}, nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "overlay-to-underlay").Return(nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "underlay-to-overlay").Return(nil)
+	mockOvnClient.EXPECT().DeleteLogicalRouterPolicyByUUID(util.DefaultVpc, "overlay-only-physical-gw").Return(nil)
+
+	err = ctrl.addPolicyRouteForU2OInterconn(subnet)
+	require.NoError(t, err)
+}
+
+func TestU2OOverlayCIDRsChanged(t *testing.T) {
+	t.Parallel()
+
+	makeSubnet := func(vlan, vpc, cidr string) *kubeovnv1.Subnet {
+		return &kubeovnv1.Subnet{
+			Spec: kubeovnv1.SubnetSpec{
+				Vlan:      vlan,
+				Vpc:       vpc,
+				CIDRBlock: cidr,
+			},
+		}
+	}
+
+	tests := []struct {
+		name string
+		old  *kubeovnv1.Subnet
+		new  *kubeovnv1.Subnet
+		want bool
+	}{
+		{
+			name: "underlay cidr change does not affect overlay cidrs",
+			old:  makeSubnet("vlan1", "vpc-a", "10.16.1.0/24"),
+			new:  makeSubnet("vlan1", "vpc-a", "10.16.2.0/24"),
+		},
+		{
+			name: "overlay cidr change affects overlay cidrs",
+			old:  makeSubnet("", "vpc-a", "10.244.0.0/16"),
+			new:  makeSubnet("", "vpc-a", "10.245.0.0/16"),
+			want: true,
+		},
+		{
+			name: "overlay vpc change affects old and new overlay cidrs",
+			old:  makeSubnet("", "vpc-a", "10.244.0.0/16"),
+			new:  makeSubnet("", "vpc-b", "10.244.0.0/16"),
+			want: true,
+		},
+		{
+			name: "overlay changed to underlay affects overlay cidrs",
+			old:  makeSubnet("", "vpc-a", "10.244.0.0/16"),
+			new:  makeSubnet("vlan1", "vpc-a", "10.244.0.0/16"),
+			want: true,
+		},
+		{
+			name: "underlay changed to overlay affects overlay cidrs",
+			old:  makeSubnet("vlan1", "vpc-a", "10.244.0.0/16"),
+			new:  makeSubnet("", "vpc-a", "10.244.0.0/16"),
+			want: true,
+		},
+		{
+			name: "overlay unchanged does not affect overlay cidrs",
+			old:  makeSubnet("", "vpc-a", "10.244.0.0/16"),
+			new:  makeSubnet("", "vpc-a", "10.244.0.0/16"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, u2oOverlayCIDRsChanged(tt.old, tt.new))
 		})
 	}
 }
