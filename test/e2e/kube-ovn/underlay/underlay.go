@@ -33,8 +33,9 @@ import (
 )
 
 const (
-	dockerNetworkName = "kube-ovn-vlan"
-	curlListenPort    = 8081
+	dockerNetworkName            = "kube-ovn-vlan"
+	curlListenPort               = 8081
+	underlayReservedStartIPCount = 20
 )
 
 func makeProviderNetwork(providerNetworkName string, exchangeLinkName bool, linkMap map[string]*iproute.Link) *apiv1.ProviderNetwork {
@@ -134,6 +135,39 @@ func underlayExcludeIPs(f *framework.Framework, network *dockernetwork.Inspect, 
 		}
 		if networkSettings.GlobalIPv6Address.IsValid() && f.HasIPv6() {
 			appendIP(networkSettings.GlobalIPv6Address.String())
+		}
+	}
+
+	return excludeIPs
+}
+
+func reservedStartIPsForCIDRBlock(cidrBlock string, count int) []string {
+	ginkgo.GinkgoHelper()
+
+	if count <= 0 {
+		return nil
+	}
+
+	excludeIPs := make([]string, 0, 2)
+	for cidr := range strings.SplitSeq(cidrBlock, ",") {
+		_, ipNet, err := net.ParseCIDR(cidr)
+		framework.ExpectNoError(err)
+		ipRange := ipam.NewIPRangeFromCIDR(*ipNet)
+
+		firstIP, err := util.FirstIP(cidr)
+		framework.ExpectNoError(err)
+		start, err := ipam.NewIP(firstIP)
+		framework.ExpectNoError(err)
+
+		end := start.Add(int64(count - 1))
+		if ipRange.End().LessThan(end) {
+			end = ipRange.End()
+		}
+
+		if start.Equal(end) {
+			excludeIPs = append(excludeIPs, start.String())
+		} else {
+			excludeIPs = append(excludeIPs, start.String()+".."+end.String())
 		}
 	}
 
@@ -1045,6 +1079,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		framework.ExpectNotEmpty(gateway)
 
 		excludeIPs := underlayExcludeIPs(f, network, kindNodes, dockerNetwork.ID)
+		excludeIPs = append(excludeIPs, reservedStartIPsForCIDRBlock(strings.Join(underlayCidr, ","), underlayReservedStartIPCount)...)
 
 		ginkgo.By("Creating underlay subnet " + subnetName + " with overlayOnlyRouting")
 		subnet := framework.MakeSubnet(subnetName, vlanName, strings.Join(underlayCidr, ","), strings.Join(gateway, ","), "", "", excludeIPs, nil, []string{namespaceName})
