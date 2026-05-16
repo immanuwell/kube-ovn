@@ -101,6 +101,70 @@ func waitServiceEndpointsReady(cs clientset.Interface, namespace, serviceName st
 	}, fmt.Sprintf("endpoints %s has at least one ready address", serviceName))
 }
 
+func underlayExcludeIPs(f *framework.Framework, network *dockernetwork.Inspect, nodes []kind.Node, networkID string) []string {
+	ginkgo.GinkgoHelper()
+
+	excludeIPs := make([]string, 0, len(network.Containers)*2+len(nodes)*2)
+	seen := make(map[string]struct{}, cap(excludeIPs))
+	appendIP := func(ip string) {
+		if ip == "" {
+			return
+		}
+		if _, ok := seen[ip]; ok {
+			return
+		}
+		seen[ip] = struct{}{}
+		excludeIPs = append(excludeIPs, ip)
+	}
+
+	for _, container := range network.Containers {
+		if container.IPv4Address.IsValid() && f.HasIPv4() {
+			appendIP(container.IPv4Address.Addr().String())
+		}
+		if container.IPv6Address.IsValid() && f.HasIPv6() {
+			appendIP(container.IPv6Address.Addr().String())
+		}
+	}
+
+	for _, node := range nodes {
+		networkSettings := nodeDockerNetworkSettings(node, networkID)
+		framework.ExpectNotNil(networkSettings, "node %s should be connected to docker network %s", node.Name(), dockerNetworkName)
+		if networkSettings.IPAddress.IsValid() && f.HasIPv4() {
+			appendIP(networkSettings.IPAddress.String())
+		}
+		if networkSettings.GlobalIPv6Address.IsValid() && f.HasIPv6() {
+			appendIP(networkSettings.GlobalIPv6Address.String())
+		}
+	}
+
+	return excludeIPs
+}
+
+func removeNodeIPsFromProviderBridge(providerNetworkName string, nodes []kind.Node) {
+	ginkgo.GinkgoHelper()
+
+	bridgeName := util.ExternalBridgeName(providerNetworkName)
+	for _, node := range nodes {
+		links, err := node.ListLinks()
+		framework.ExpectNoError(err, "failed to list links on node %s: %v", node.Name(), err)
+
+		var bridge *iproute.Link
+		for i, link := range links {
+			if link.IfName == bridgeName {
+				bridge = &links[i]
+				break
+			}
+		}
+		framework.ExpectNotNil(bridge, "bridge %s should exist on node %s", bridgeName, node.Name())
+
+		for _, addr := range bridge.NonLinkLocalAddresses() {
+			ginkgo.By(fmt.Sprintf("Deleting node IP %s from provider bridge %s on node %s", addr, bridgeName, node.Name()))
+			err = iproute.AddressDel(bridgeName, addr, node.Exec)
+			framework.ExpectNoError(err, "failed to delete address %s from bridge %s on node %s", addr, bridgeName, node.Name())
+		}
+	}
+}
+
 func waitSubnetU2OStatus(f *framework.Framework, subnetName string, subnetClient *framework.SubnetClient, enableU2O bool) {
 	ginkgo.GinkgoHelper()
 
@@ -939,6 +1003,11 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		pn := makeProviderNetwork(providerNetworkName, false, linkMap)
 		_ = providerNetworkClient.CreateSync(pn)
 
+		ginkgo.By("Getting kind nodes")
+		kindNodes, err := kind.ListNodes(clusterName, "")
+		framework.ExpectNoError(err, "getting nodes in kind cluster")
+		removeNodeIPsFromProviderBridge(providerNetworkName, kindNodes)
+
 		ginkgo.By("Getting docker network " + dockerNetworkName)
 		network, err := docker.NetworkInspect(dockerNetworkName)
 		framework.ExpectNoError(err, "getting docker network "+dockerNetworkName)
@@ -975,15 +1044,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		framework.ExpectNotEmpty(underlayCidr)
 		framework.ExpectNotEmpty(gateway)
 
-		excludeIPs := make([]string, 0, len(network.Containers)*2)
-		for _, container := range network.Containers {
-			if container.IPv4Address.IsValid() && f.HasIPv4() {
-				excludeIPs = append(excludeIPs, container.IPv4Address.Addr().String())
-			}
-			if container.IPv6Address.IsValid() && f.HasIPv6() {
-				excludeIPs = append(excludeIPs, container.IPv6Address.Addr().String())
-			}
-		}
+		excludeIPs := underlayExcludeIPs(f, network, kindNodes, dockerNetwork.ID)
 
 		ginkgo.By("Creating underlay subnet " + subnetName + " with overlayOnlyRouting")
 		subnet := framework.MakeSubnet(subnetName, vlanName, strings.Join(underlayCidr, ","), strings.Join(gateway, ","), "", "", excludeIPs, nil, []string{namespaceName})
