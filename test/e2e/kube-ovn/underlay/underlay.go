@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	dockernetwork "github.com/moby/moby/api/types/network"
@@ -665,7 +664,6 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 			underlayCidr = append(underlayCidr, cidrV6)
 			gateway = append(gateway, gatewayV6)
 		}
-
 		excludeIPs := make([]string, 0, len(network.Containers)*2)
 		for _, container := range network.Containers {
 			if container.IPv4Address.IsValid() && f.HasIPv4() {
@@ -950,7 +948,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		_ = vlanClient.Create(vlan)
 
 		var cidrV4, cidrV6, gatewayV4, gatewayV6 string
-		for _, config := range dockerNetwork.IPAM.Config {
+		for _, config := range network.IPAM.Config {
 			switch util.CheckProtocol(config.Subnet.String()) {
 			case apiv1.ProtocolIPv4:
 				if f.HasIPv4() {
@@ -974,6 +972,8 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 			underlayCidr = append(underlayCidr, cidrV6)
 			gateway = append(gateway, gatewayV6)
 		}
+		framework.ExpectNotEmpty(underlayCidr)
+		framework.ExpectNotEmpty(gateway)
 
 		excludeIPs := make([]string, 0, len(network.Containers)*2)
 		for _, container := range network.Containers {
@@ -990,6 +990,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		subnet.Spec.U2OInterconnection = true
 		subnet.Spec.U2OFeatures.OverlayOnlyRouting = true
 		subnet = subnetClient.CreateSync(subnet)
+		waitSubnetU2OStatus(f, subnetName, subnetClient, true)
 
 		defaultSubnet := subnetClient.Get(util.DefaultSubnet)
 
@@ -1950,29 +1951,53 @@ func nodeJoinIPForProtocol(cs clientset.Interface, protocol string) string {
 func checkKoOvnTracePolicy(namespace, podName, targetIP, description string, keywords []string) {
 	ginkgo.GinkgoHelper()
 
-	trace, err := runKoOvnTrace(namespace+"/"+podName, targetIP, "tcp", curlListenPort)
-	framework.ExpectNoError(err, "ovn-trace %s failed:\n%s", description, trace)
+	framework.WaitUntil(3*time.Second, 60*time.Second, func(_ context.Context) (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 
-	for _, keyword := range keywords {
-		if !strings.Contains(trace, keyword) {
-			framework.Failf("ovn-trace %s does not contain %q\n%s", description, keyword, trace)
+		cmd := exec.CommandContext(ctx, "kubectl", "ko", "ovn-trace", namespace+"/"+podName, targetIP, "tcp", strconv.Itoa(curlListenPort))
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			framework.Logf("ovn-trace %s failed: %v\n%s", description, err, output)
+			return false, nil
 		}
-	}
-	framework.Logf("ovn-trace %s matched keywords: %s", description, strings.Join(keywords, ", "))
+
+		trace := string(output)
+		for _, keyword := range keywords {
+			if !strings.Contains(trace, keyword) {
+				framework.Logf("ovn-trace %s does not contain %q\n%s", description, keyword, trace)
+				return false, nil
+			}
+		}
+		framework.Logf("ovn-trace %s matched keywords: %s", description, strings.Join(keywords, ", "))
+		return true, nil
+	}, "ovn-trace "+description+" should contain policy keywords: "+strings.Join(keywords, ", "))
 }
 
 func checkKoOvnTracePolicyNotMatched(namespace, podName, targetIP, description string, keywords []string) {
 	ginkgo.GinkgoHelper()
 
-	trace, err := runKoOvnTrace(namespace+"/"+podName, targetIP, "tcp", curlListenPort)
-	framework.ExpectNoError(err, "ovn-trace %s failed:\n%s", description, trace)
+	framework.WaitUntil(3*time.Second, 60*time.Second, func(_ context.Context) (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 
-	for _, keyword := range keywords {
-		if strings.Contains(trace, keyword) {
-			framework.Failf("ovn-trace %s unexpectedly contains %q\n%s", description, keyword, trace)
+		cmd := exec.CommandContext(ctx, "kubectl", "ko", "ovn-trace", namespace+"/"+podName, targetIP, "tcp", strconv.Itoa(curlListenPort))
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			framework.Logf("ovn-trace %s failed: %v\n%s", description, err, output)
+			return false, nil
 		}
-	}
-	framework.Logf("ovn-trace %s did not match keywords: %s", description, strings.Join(keywords, ", "))
+
+		trace := string(output)
+		for _, keyword := range keywords {
+			if strings.Contains(trace, keyword) {
+				framework.Logf("ovn-trace %s unexpectedly contains %q\n%s", description, keyword, trace)
+				return false, nil
+			}
+		}
+		framework.Logf("ovn-trace %s did not match keywords: %s", description, strings.Join(keywords, ", "))
+		return true, nil
+	}, "ovn-trace "+description+" should not contain policy keywords: "+strings.Join(keywords, ", "))
 }
 
 func checkPolicy(hitPolicyStr string, expectPolicyExist bool, vpcName string) {
@@ -1993,35 +2018,6 @@ func checkPolicy(hitPolicyStr string, expectPolicyExist bool, vpcName string) {
 		}
 		return found == expectPolicyExist, nil
 	}, fmt.Sprintf("policy %q exist=%v in vpc %s", hitPolicyStr, expectPolicyExist, vpcName))
-}
-
-func runKoOvnTrace(source, targetIP, protocol string, targetPort int) (string, error) {
-	ginkgo.GinkgoHelper()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	cmd := exec.Command("kubectl", "ko", "ovn-trace", source, targetIP, protocol, strconv.Itoa(targetPort))
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	done := make(chan struct{})
-	var output []byte
-	var err error
-	go func() {
-		output, err = cmd.CombinedOutput()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return string(output), err
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		<-done
-		return string(output), ctx.Err()
-	}
 }
 
 func checkU2OFilterOpenFlowExist(clusterName string, pn *apiv1.ProviderNetwork, subnet *apiv1.Subnet, expectRuleExist bool) error {
