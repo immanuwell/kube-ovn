@@ -1051,7 +1051,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		_ = vlanClient.Create(vlan)
 
 		var cidrV4, cidrV6, gatewayV4, gatewayV6 string
-		for _, config := range network.IPAM.Config {
+		for _, config := range dockerNetwork.IPAM.Config {
 			switch util.CheckProtocol(config.Subnet.String()) {
 			case apiv1.ProtocolIPv4:
 				if f.HasIPv4() {
